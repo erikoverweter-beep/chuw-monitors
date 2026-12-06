@@ -1,0 +1,106 @@
+name: Canary
+# Daily production canary for Chuw, moved out of the private chuw-scan repo so
+# that a GitHub Actions budget stop there cannot silence it (standard runners
+# in public repos are free). The check code lives in chuw-scan (main branch):
+# scripts/canary. This repo is PUBLIC, so the run log shows OK or FAIL only;
+# details go to a `canary-failure` issue in chuw-scan.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *"
+
+permissions: {}
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TARGET_REPO: erikoverweter-beep/chuw-scan
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the check code from chuw-scan
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: erikoverweter-beep/chuw-scan
+          ref: main
+          path: chuw-scan
+          token: ${{ secrets.CHUW_SCAN_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: scripts/canary
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.7
+
+      - name: Page and edge functions answer
+        env:
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: |
+          set +e
+          : > "$RUNNER_TEMP/failures.txt"
+          check_url() {
+            local name="$1" url="$2" method="$3" origin="$4" extra=()
+            [ -n "$origin" ] && extra+=(-H "Origin: $origin" -H "Access-Control-Request-Method: POST")
+            # -L: the bare domain sends visitors without the app cookie to /welcome.
+            code=$(curl -s -L -o "$RUNNER_TEMP/body_${name}" -w "%{http_code}" --max-time 15 -X "$method" "${extra[@]}" "$url")
+            if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+              echo "${name}: HTTP ${code}" >> "$RUNNER_TEMP/failures.txt"
+            fi
+          }
+          check_url frontend "https://chuw.app/" GET ""
+          if [ -f "$RUNNER_TEMP/body_frontend" ] && ! grep -qi chuw "$RUNNER_TEMP/body_frontend"; then
+            echo "frontend: response body missing expected marker" >> "$RUNNER_TEMP/failures.txt"
+          fi
+          if [ -z "$SUPABASE_PROJECT_REF" ]; then
+            echo "edge functions: SUPABASE_PROJECT_REF secret not set" >> "$RUNNER_TEMP/failures.txt"
+          else
+            base="https://${SUPABASE_PROJECT_REF}.supabase.co/functions/v1"
+            # CORS preflights only: no API credits, no data, no guest scans.
+            for fn in analyze-product lookup-barcode score-grocery-list; do
+              check_url "$fn" "$base/$fn" OPTIONS "https://chuw.app"
+            done
+          fi
+          if [ -s "$RUNNER_TEMP/failures.txt" ]; then echo "FAIL"; else echo "OK"; fi
+
+      - name: Signed-in scan
+        env:
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          CANARY_EMAIL: ${{ secrets.CANARY_EMAIL }}
+          CANARY_PASSWORD: ${{ secrets.CANARY_PASSWORD }}
+        run: |
+          script=chuw-scan/scripts/canary/scan-canary.ts
+          if [ ! -f "$script" ]; then
+            echo "Signed-in scan not on chuw-scan main yet; skipped."
+            exit 0
+          fi
+          # Signed in as the owner test account, never as a guest. Output stays
+          # out of this public log.
+          if env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY deno run --no-lock --node-modules-dir=none \
+               --allow-env --allow-write --allow-net="${SUPABASE_PROJECT_REF}.supabase.co" \
+               "$script" > "$RUNNER_TEMP/scan.txt" 2>&1; then
+            echo "OK"
+          else
+            { echo "signed-in scan failed:"; cat "$RUNNER_TEMP/scan.txt"; } >> "$RUNNER_TEMP/failures.txt"
+            echo "FAIL"
+          fi
+
+      - name: Report
+        id: report
+        env:
+          GH_TOKEN: ${{ secrets.CHUW_SCAN_TOKEN }}
+        run: |
+          if [ -s "$RUNNER_TEMP/failures.txt" ]; then
+            { echo "Canary check failing:"; echo; echo '```'; cat "$RUNNER_TEMP/failures.txt"; echo '```'; } > "$RUNNER_TEMP/body.md"
+            scripts/file-issue.sh open canary-failure "Canary check failing" "$RUNNER_TEMP/body.md"
+            echo "::error::Canary FAIL. Details are in the canary-failure issue in chuw-scan."
+            exit 1
+          fi
+          scripts/file-issue.sh close canary-failure "Canary checks recovered. Closing."
+          echo "Canary OK"

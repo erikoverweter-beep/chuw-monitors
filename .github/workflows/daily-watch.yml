@@ -1,0 +1,112 @@
+name: Daily watch
+# Daily Supabase plan limits check and production watch for Chuw, moved out of
+# the private chuw-scan repo so that a GitHub Actions budget stop there cannot
+# silence them (standard runners in public repos are free). The check code
+# lives in chuw-scan (main branch): scripts/supabase-limits, scripts/prod-watch
+# and supabase/cron/jobs.sql. This repo is PUBLIC, so the run log shows the
+# level only; details go to `supabase-limits` and `prod-watch` issues in
+# chuw-scan. A run fails (and GitHub emails the owner) when either is not OK.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "20 6 * * *"
+
+permissions: {}
+
+concurrency:
+  group: daily-watch
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TARGET_REPO: erikoverweter-beep/chuw-scan
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the check code from chuw-scan
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: erikoverweter-beep/chuw-scan
+          ref: main
+          path: chuw-scan
+          token: ${{ secrets.CHUW_SCAN_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/supabase-limits
+            scripts/prod-watch
+            supabase/cron
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.7
+
+      # Each check prints a report ending in "Overall: <level>". The report goes
+      # to a file, never to this public log or the run summary.
+      - name: Supabase plan limits
+        id: limits
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_STAGING_PROJECT_REF: ${{ secrets.SUPABASE_STAGING_PROJECT_REF }}
+        run: |
+          out="$RUNNER_TEMP/limits.txt"
+          env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY deno run --no-lock --node-modules-dir=none \
+            --allow-env --allow-write --allow-net=api.supabase.com \
+            chuw-scan/scripts/supabase-limits/check-limits.ts > "$out" 2>&1 || true
+          level="$(sed -n 's/^Overall: //p' "$out" | tail -1)"
+          level="${level:-error}"
+          echo "level=$level" >> "$GITHUB_OUTPUT"
+          echo "Supabase plan limits: $level"
+
+      - name: Production watch
+        id: watch
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          OPENROUTER_CREDITS_KEY: ${{ secrets.OPENROUTER_CREDITS_KEY }}
+        run: |
+          script=chuw-scan/scripts/prod-watch/check-prod-watch.ts
+          if [ ! -f "$script" ]; then
+            echo "level=ok" >> "$GITHUB_OUTPUT"
+            echo "Production watch not on chuw-scan main yet; skipped."
+            exit 0
+          fi
+          out="$RUNNER_TEMP/watch.txt"
+          env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY deno run --no-lock --node-modules-dir=none \
+            --allow-env --allow-write --allow-read \
+            --allow-net=api.supabase.com,openrouter.ai \
+            "$script" > "$out" 2>&1 || true
+          level="$(sed -n 's/^Overall: //p' "$out" | tail -1)"
+          level="${level:-error}"
+          echo "level=$level" >> "$GITHUB_OUTPUT"
+          echo "Production watch: $level"
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.CHUW_SCAN_TOKEN }}
+          LIMITS_LEVEL: ${{ steps.limits.outputs.level }}
+          WATCH_LEVEL: ${{ steps.watch.outputs.level }}
+        run: |
+          status=0
+          if [ "$LIMITS_LEVEL" = "ok" ]; then
+            scripts/file-issue.sh close supabase-limits "Every Supabase plan line is OK again. Closing."
+          else
+            { echo "Supabase plan check: **${LIMITS_LEVEL^^}**"; echo; cat "$RUNNER_TEMP/limits.txt"; } > "$RUNNER_TEMP/limits.md"
+            scripts/file-issue.sh open supabase-limits "Supabase plan limit: $LIMITS_LEVEL" "$RUNNER_TEMP/limits.md"
+            status=1
+          fi
+          if [ "$WATCH_LEVEL" = "ok" ]; then
+            scripts/file-issue.sh close prod-watch "Every production watch line is OK again. Closing."
+          else
+            { echo "Production watch: **${WATCH_LEVEL^^}**"; echo; cat "$RUNNER_TEMP/watch.txt"; } > "$RUNNER_TEMP/watch.md"
+            scripts/file-issue.sh open prod-watch "Production watch: $WATCH_LEVEL" "$RUNNER_TEMP/watch.md"
+            status=1
+          fi
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Supabase limits: $LIMITS_LEVEL; production watch: $WATCH_LEVEL. Details are in the chuw-scan issues."
+          fi
+          exit "$status"
